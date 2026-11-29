@@ -27,6 +27,12 @@ void put_proc(struct pcb_t * proc);
 /* Add a new process to ready queue */
 void add_proc(struct pcb_t * proc);
 
+/* Remove a finished process from running_list under queue_lock */
+void finish_proc(struct pcb_t * proc);
+
+/* Look up a running process by PID under queue_lock (PID passing) */
+struct pcb_t * find_running_proc(struct krnl_t * krnl, uint32_t pid);
+
 #ifdef __cplusplus
 }
 #endif

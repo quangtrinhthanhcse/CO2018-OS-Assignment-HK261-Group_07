@@ -25,13 +25,21 @@ static int slot[MAX_PRIO];
 #endif
 
 int queue_empty(void) {
+	int ret;
+
+	pthread_mutex_lock(&queue_lock);
 #ifdef MLQ_SCHED
 	unsigned long prio;
-	for (prio = 0; prio < MAX_PRIO; prio++)
-		if(!empty(&mlq_ready_queue[prio])) 
+	for (prio = 0; prio < MAX_PRIO; prio++) {
+		if (!empty(&mlq_ready_queue[prio])) {
+			pthread_mutex_unlock(&queue_lock);
 			return -1;
+		}
+	}
 #endif
-	return (empty(&ready_queue) && empty(&run_queue));
+	ret = (empty(&ready_queue) && empty(&run_queue));
+	pthread_mutex_unlock(&queue_lock);
+	return ret;
 }
 
 void init_scheduler(void) {
@@ -108,18 +116,13 @@ void put_mlq_proc(struct pcb_t * proc) {
 	if (proc->prio >= MAX_PRIO) {
 		return;
 	}
+
+	pthread_mutex_lock(&queue_lock);
 	if (proc->krnl != NULL) {
 		proc->krnl->ready_queue = &ready_queue;
 		proc->krnl->mlq_ready_queue = mlq_ready_queue;
 		proc->krnl->running_list = &running_list;
 	}
-
-	/* TODO: put running proc to running_list 
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
-
-	pthread_mutex_lock(&queue_lock);
 	purgequeue(&running_list, proc);
 	enqueue(&mlq_ready_queue[proc->prio], proc);
 	pthread_mutex_unlock(&queue_lock);
@@ -132,18 +135,13 @@ void add_mlq_proc(struct pcb_t * proc) {
 	if (proc->prio >= MAX_PRIO) {
 		return;
 	}
+
+	pthread_mutex_lock(&queue_lock);
 	if (proc->krnl != NULL) {
 		proc->krnl->ready_queue = &ready_queue;
 		proc->krnl->mlq_ready_queue = mlq_ready_queue;
 		proc->krnl->running_list = &running_list;
 	}
-
-	/* TODO: put running proc to running_list
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
-       
-	pthread_mutex_lock(&queue_lock);
 	enqueue(&mlq_ready_queue[proc->prio], proc);
 	pthread_mutex_unlock(&queue_lock);	
 }
@@ -164,10 +162,6 @@ struct pcb_t * get_proc(void) {
 	struct pcb_t * proc = NULL;
 
 	pthread_mutex_lock(&queue_lock);
-	/*TODO: get a process from [ready_queue].
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
 	if (!empty(&ready_queue)) {
 		proc = dequeue(&ready_queue);
 	} else if (!empty(&run_queue)) {
@@ -185,17 +179,12 @@ void put_proc(struct pcb_t * proc) {
 	if (proc == NULL) {
 		return;
 	}
+
+	pthread_mutex_lock(&queue_lock);
 	if (proc->krnl != NULL) {
 		proc->krnl->ready_queue = &ready_queue;
 		proc->krnl->running_list = &running_list;
 	}
-
-	/* TODO: put running proc to running_list 
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
-
-	pthread_mutex_lock(&queue_lock);
 	purgequeue(&running_list, proc);
 	enqueue(&run_queue, proc);
 	pthread_mutex_unlock(&queue_lock);
@@ -205,18 +194,46 @@ void add_proc(struct pcb_t * proc) {
 	if (proc == NULL) {
 		return;
 	}
+
+	pthread_mutex_lock(&queue_lock);
 	if (proc->krnl != NULL) {
 		proc->krnl->ready_queue = &ready_queue;
 		proc->krnl->running_list = &running_list;
 	}
-
-	/* TODO: put running proc to running_list 
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
-
-	pthread_mutex_lock(&queue_lock);
 	enqueue(&ready_queue, proc);
 	pthread_mutex_unlock(&queue_lock);	
 }
 #endif
+
+void finish_proc(struct pcb_t * proc) {
+	if (proc == NULL) {
+		return;
+	}
+
+	pthread_mutex_lock(&queue_lock);
+	purgequeue(&running_list, proc);
+	pthread_mutex_unlock(&queue_lock);
+}
+
+struct pcb_t * find_running_proc(struct krnl_t * krnl, uint32_t pid) {
+	struct pcb_t * proc = NULL;
+	int i;
+
+	if (krnl == NULL) {
+		return NULL;
+	}
+
+	pthread_mutex_lock(&queue_lock);
+	if (krnl->running_list != NULL) {
+		for (i = 0; i < krnl->running_list->size; i++) {
+			if (krnl->running_list->proc[i] != NULL &&
+			    krnl->running_list->proc[i]->pid == pid) {
+				proc = krnl->running_list->proc[i];
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&queue_lock);
+
+	return proc;
+}

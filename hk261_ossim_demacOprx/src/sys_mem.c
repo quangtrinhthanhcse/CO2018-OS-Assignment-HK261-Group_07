@@ -12,6 +12,7 @@
 #include "os-mm.h"
 #include "libmem.h"
 #include "queue.h"
+#include "sched.h"
 #include <stdlib.h>
 
 #ifdef MM64
@@ -20,50 +21,30 @@
 #include "mm.h"
 #endif
 
-//typedef char BYTE;
-
 int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
 {
-   int memop = regs->a1;
+   int memop;
    BYTE value;
-   /* 
-    * TODO THIS DUMMY CREATE EMPTY PROC TO AVOID COMPILER NOTIFY 
-    *      need to be eliminated
-	*/
+   struct pcb_t *caller = NULL;
 
-    struct pcb_t *caller = NULL;
+   if (krnl == NULL || regs == NULL)
+       return -1;
+
+   memop = regs->a1;
 
    /*
     * @bksysnet: Please note in the dual spacing design
     *            syscall implementations are in kernel space.
+    *            User space passes only PID; kernel resolves PCB safely under queue_lock.
     */
-
-   /* TODO: Traverse proclist to terminate the proc
-    *       stcmp to check the process match proc_name
-    */
-    if (krnl->running_list == NULL)
-        return -1;
-
-    for (int i = 0; i < krnl->running_list->size; i++)
-    {
-        if (krnl->running_list->proc[i] != NULL && krnl->running_list->proc[i]->pid == pid)
-        {
-            caller = krnl->running_list->proc[i];
-            break;
-        }
-    }
-
-    if (caller == NULL || caller->mm == NULL)
-        return -1;
-    /* TODO Maching and marking the process */
-    /* user process are not allowed to access directly pcb in kernel space of syscall */
-    //....
+   caller = find_running_proc(krnl, pid);
+   if (caller == NULL || caller->mm == NULL)
+       return -1;
 
    switch (memop) {
    case SYSMEM_MAP_OP:
-            /* Reserved process case*/
-			vmap_pgd_memset(caller, regs->a2, regs->a3);
-            break;
+            /* Reserved process case */
+            return vmap_pgd_memset(caller, regs->a2, regs->a3);
    case SYSMEM_INC_OP:
             return inc_vma_limit(caller, regs->a2, regs->a3);
    case SYSMEM_SWP_OP:
