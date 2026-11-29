@@ -906,7 +906,7 @@ int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t desti
   if (source >= PAGING_MAX_SYMTBL_SZ || destination >= PAGING_MAX_SYMTBL_SZ)
     return -1;
   if (size == 0)
-    return 0;
+    return 1;
 
   if (umem_rg_len(caller, (int)source, &ulen) != 0 || !in_range(ulen, offset, size))
     return -1;
@@ -922,7 +922,7 @@ int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t desti
       return -1;
   }
 
-  return 0;
+  return 1;
 }
 
 int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destination, uint32_t offset, uint32_t size)
