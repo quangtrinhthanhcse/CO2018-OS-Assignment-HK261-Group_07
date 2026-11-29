@@ -74,7 +74,7 @@ static void * cpu_routine(void * args) {
 			/* No process is running, the we load new process from
 		 	* ready queue */
 			proc = get_proc();
-			if (proc == NULL) {
+			if (proc == NULL && !done) {
                            next_slot(timer_id);
                            continue; /* First load failed. skip dummy load */
                         }
