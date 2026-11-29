@@ -154,6 +154,17 @@ static void * ld_routine(void * args) {
 #else
 	os.krnl_pgd = (uint32_t*)malloc(PAGING_MAX_PGN * sizeof(uint32_t));
 #endif
+	if (os.krnl_pgd == NULL) {
+		printf("Cannot allocate kernel page table\n");
+		done = 1;
+		detach_event(timer_id);
+		pthread_exit(NULL);
+	}
+#ifdef MM64
+	memset(os.krnl_pgd, 0, PAGING64_MAX_PGN * sizeof(addr_t));
+#else
+	memset(os.krnl_pgd, 0, PAGING_MAX_PGN * sizeof(uint32_t));
+#endif
 	i=0;
 	printf("ld_routine\n");
 	os.mram = mram;
