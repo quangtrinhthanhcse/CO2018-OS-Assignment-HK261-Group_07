@@ -584,6 +584,9 @@ int kmem_va2pa(struct krnl_t *krnl, addr_t va, addr_t *pa)
 
 static int kmem_take_contig_frames(struct memphy_struct *mp, addr_t npg, addr_t *first)
 {
+  if (mp == NULL || mp->storage == NULL || mp->maxsz <= 0 || first == NULL)
+    return -1;
+  
   addr_t nfr = (addr_t)mp->maxsz / KMEM_PAGESZ;
   if (npg == 0 || npg > nfr)
     return -1;
@@ -713,6 +716,10 @@ addr_t __kmalloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t 
     goto out;
 
   addr_t npg = (aligned_end - start) / KMEM_PAGESZ;
+  for (addr_t k = 0; k < npg; k++)
+    if (kwalk(krnl, start + k * KMEM_PAGESZ) == NULL)
+      goto out;
+
   addr_t fpn0;
   if (kmem_take_contig_frames(krnl->mram, npg, &fpn0) != 0)
     goto out;
@@ -942,7 +949,7 @@ int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destina
   if (source >= PAGING_MAX_SYMTBL_SZ || destination >= PAGING_MAX_SYMTBL_SZ)
     return -1;
   if (size == 0)
-    return 1;               
+    return 0;               
 
   if (kmem_rg_len(caller, (int)source, &klen) != 0 || !in_range(klen, offset, size))
     return -1;
@@ -958,7 +965,7 @@ int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destina
       return -1;
   }
 
-  return 1;
+  return 0;
 }
 
 /* kmem_access - one byte of a kernel region, read (is_write=0) or write. */
@@ -1028,7 +1035,7 @@ int __read_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, 
 {
   /* TODO: provide OS memory operator for kernel memory region */
   //krnl->krnl_pgd ... or krnl->pgd ... based on kmem implementation strategy
-
+  (void)vmaid;
   return kmem_access(caller, rgid, offset, 0, data, 0);
 }
 
@@ -1043,7 +1050,7 @@ int __write_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset,
 {
   /* TODO: provide OS memory operator for kernel memory region */
   //krnl->krnl_pgd ... or krnl->pgd ... based on kmem implementation strategy
-
+  (void)vmaid;
   return kmem_access(caller, rgid, offset, 1, NULL, value);
 }
 
@@ -1059,7 +1066,7 @@ int __read_user_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BY
   /* TODO: provide OS level management user memory access */
   //krnl->pgd ... or krnl->krnl_pgd  ... based on kmem implementation strategy
 
-   if (data == NULL)
+  if (data == NULL)
     return -1;
 
   pthread_mutex_lock(&mmvm_lock);   /* pg_getpage may swap pages */
