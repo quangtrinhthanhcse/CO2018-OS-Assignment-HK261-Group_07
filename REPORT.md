@@ -450,11 +450,41 @@ Xét không gian địa chỉ ảo **57 bit** (`PAGING64_CPU_BUS_WIDTH = 57`), k
 
 ### 5.1. Cơ chế Phân tách Địa chỉ Chuẩn tắc (Canonical Address) và Bảo vệ Bộ nhớ Nhân
 *(Phần nội dung chi tiết sẽ do thành viên phụ trách B5 cập nhật)*
+Trong mô phỏng, tiến trình không được truy cập bộ nhớ chỉ bằng cách đưa ra một địa chỉ vật lý. Mỗi vùng nhớ được định danh bằng `rgid`; hệ điều hành tra bảng vùng tương ứng, kiểm tra giới hạn rồi mới dịch địa chỉ ảo sang RAM. User và kernel có metadata cùng bảng dịch riêng:
 
+| Không gian | Metadata / bảng dịch | Đường truy cập |
+| :--- | :--- | :--- |
+| **User** | `caller->mm->symrgtbl` và page table của tiến trình | `libread()` / `libwrite()` gọi `__read()` / `__write()`, sau đó truy cập qua `pg_getval()` / `pg_setval()` |
+| **Kernel (`kmem`)** | Bảng vùng `ksymrgtbl` (gắn với `pid`, `rgid`) và `caller->krnl->krnl_pgd` | `__read_kernel_mem()` / `__write_kernel_mem()` tra vùng kernel rồi dịch qua `kmem_va2pa()` |
+
+`ld_routine()` cấp phát `krnl_pgd` bằng `malloc()` và khởi tạo các entry về 0 trước khi nạp tiến trình. Trong `libmem.c`, `kwalk()` chỉ chấp nhận page number nằm trong giới hạn của bảng; `kmem_va2pa()` từ chối entry chưa có cờ present. Vì vậy, vùng kernel chưa cấp phát không có ánh xạ hợp lệ.
+
+Các lệnh `read` và `write` của tiến trình chỉ tra `caller->mm`; chúng không thử tra `krnl_pgd` khi vùng user không hợp lệ. Đường đọc/ghi kernel chỉ được gọi nội bộ bởi thao tác quản lý kernel và các hàm copy có kiểm tra vùng nguồn/đích. Cách phân tách này ngăn chương trình user dùng `rgid` hoặc offset để đọc/ghi trực tiếp vùng `kmalloc`.
+
+> **Phạm vi mô phỏng:** dù tiêu đề có nhắc đến *canonical address*, code hiện mô phỏng việc bảo vệ bằng bảng trang, `rgid` và giới hạn page number; chưa có bước kiểm tra bit canonical theo phần cứng x86-64. Do đó không nên diễn giải đây là kiểm tra canonical address ở CPU thật.
 ### 5.2. Cấp phát Bộ nhớ Nhân liên tục (`__kmalloc`) và Sao chép `copy_from_user` / `copy_to_user`
 *(Phần nội dung chi tiết sẽ do thành viên phụ trách B5 cập nhật)*
+#### a) Cấp phát liên tục về mặt vật lý
 
----
+Lệnh `kmalloc <size> <rgid>` đi qua `libkmem_malloc()` đến `__kmalloc()` trong `src/libmem.c`. Hàm kiểm tra tiến trình, kích thước, `rgid` và bảng kernel trước khi cấp phát. `kmem_top` quản lý vùng địa chỉ ảo kernel; địa chỉ trang đầu tiên được bỏ qua để địa chỉ 0 không trở thành địa chỉ cấp phát.
+
+Với số trang cần cấp, `kmem_take_contig_frames()` tìm một dãy frame còn trống có số frame liên tiếp. Nếu tìm được, các frame đó được lấy khỏi `mram->free_fp_list`; `__kmalloc()` ghi các PTE present liên tiếp vào `krnl_pgd`, cập nhật vùng `ksymrgtbl` theo `pid` và `rgid`, rồi trả thành công. Nhờ các frame vật lý liên tiếp này, vùng `kmalloc` liên tục về mặt vật lý; nếu không đủ vùng địa chỉ hoặc không tìm được dãy frame phù hợp, cấp phát thất bại.
+
+`kmm_lock` bảo vệ bảng vùng kernel, `kmem_top` và `krnl_pgd`. Trong `__kmalloc()`, khóa được lấy theo thứ tự `kmm_lock` rồi `mmvm_lock`, để đồng bộ việc lấy frame dùng chung với bộ cấp phát user. Các thao tác truy cập từng byte kernel cũng lấy `kmm_lock` khi tra vùng, dịch địa chỉ và đọc/ghi RAM.
+
+#### b) Sao chép an toàn giữa User và Kernel
+
+Hai hàm copy nhận **chỉ số vùng**, offset và kích thước; chúng không nhận địa chỉ kernel tùy ý. Trước khi sao chép, mỗi hàm xác thực vùng nguồn và đích, rồi dùng `in_range()` để bảo đảm toàn bộ đoạn `[offset, offset + size)` nằm trong cả hai vùng. Dữ liệu được chuyển từng byte qua biến tạm:
+
+| Lệnh | Nguồn | Đích | Các thao tác truy cập |
+| :--- | :--- | :--- | :--- |
+| `copy_from_user` | Vùng user | Vùng kernel | `__read_user_mem()` → `__write_kernel_mem()` |
+| `copy_to_user` | Vùng kernel | Vùng user | `__read_kernel_mem()` → `__write_user_mem()` |
+
+Các hàm user-space khóa `mmvm_lock` và chỉ tra bảng vùng/page table của tiến trình; các hàm kernel-space khóa `kmm_lock` và chỉ tra vùng kernel của đúng `pid`. Hai phía được truy cập bằng API riêng, không dùng một con trỏ user để đọc trực tiếp kernel hay ngược lại. ID vùng không tồn tại, offset/kích thước vượt giới hạn hoặc truy cập trang không hợp lệ sẽ trả lỗi; thao tác thành công trả về `0`.
+
+Ví dụ luồng sử dụng đúng là cấp phát vùng user, cấp phát vùng kernel, gọi `copy_from_user` để đưa dữ liệu vào kernel và chỉ sau đó gọi `copy_to_user` để trả dữ liệu về user. Các bài `os_2_singleCPU_mlq_paging` và `os_2_mlq_paging` có các lệnh `kmalloc`, `copy_from_user` và `copy_to_user` để kiểm tra các đường xử lý này trong mô phỏng.
+
 
 ## Phần 6 (B6): Bộ đồng xử lý DMA (Verilator RTL) & Định địa chỉ Bus
 *(Phụ trách: Trần Khan - MSSV: 2510102)*
