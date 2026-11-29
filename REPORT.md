@@ -302,9 +302,9 @@ Hệ thống ở chế độ 64-bit (`#define MM64 1` trong `include/os-cfg.h`, 
   get_pd_from_address() / get_pd_from_pagenum()            |
        |                                                   |
        v                                                   |
-  mm->pgd[pgd] -> mm->p4d[p4d] -> mm->pud[pud] -> mm->pmd[pmd] -> mm->pt[pt] = PTE
-                                                                     |
-             +-------------------------------------------------------+
+  walk_pgtbl(): mm->pgd[pgd] -> p4d_tbl[p4d] -> pud_tbl[pud] -> pmd_tbl[pmd] -> pt_tbl[pt] = PTE
+                                                                                 |
+             +-------------------------------------------------------------------+
              | Kiểm tra cờ trong PTE (Hình 6 - include/mm.h)
              v
      [Bit 31: PRESENT == 1 ?]
@@ -314,13 +314,60 @@ Hệ thống ở chế độ 64-bit (`#define MM64 1` trong `include/os-cfg.h`, 
 
 #### b) Tóm tắt hiện thực tầng Bộ nhớ Vật lý & Phân trang (`src/mm-memphy.c`, `src/mm64.c`)
 - **Quản lý RAM/SWAP vật lý (`src/mm-memphy.c`):**
-  - `MEMPHY_get_freefp()`: Lấy khung trang vật lý trống ở đầu `mp->free_fp_list`, cập nhật lại danh sách và trả về `0` (hoặc `-1` nếu hết khung trống).
-  - `MEMPHY_dump()`: Duyệt và in nội dung bộ nhớ vật lý `mp->storage` theo từng byte để kiểm tra/gỡ lỗi.
-- **Khởi tạo và thao tác bảng trang 5 cấp (`src/mm64.c`):**
-  - `init_mm()`: Cấp phát 5 mảng bảng trang (`pgd`, `p4d`, `pud`, `pmd`, `pt`), mỗi bảng `PAGING64_MAX_PGN = 512` phần tử `addr_t` ($512 \times 8 = 4096$ byte) qua `calloc()`, đồng thời khởi tạo `VMA0` (`vm_start = vm_end = sbrk = 0`), đưa vùng khởi tạo vào `vm_freerg_list` và làm rỗng `symrgtbl`, `fifo_pgn`.
-  - `pte_get_entry()`, `pte_set_entry()`, `pte_set_fpn()`, `pte_set_swap()`: Truy xuất trực tiếp vào `caller->mm->pt[pt]` theo chỉ số tách bởi `get_pd_from_pagenum()`. Khi ánh xạ RAM (`pte_set_fpn()`), bật cờ `PAGING_PTE_PRESENT_MASK`, xóa cờ `SWAPPED` và ghi `fpn`. Khi đẩy trang ra SWAP (`pte_set_swap()`), xóa cờ `PRESENT`, bật cờ `SWAPPED` và ghi `swptyp` (bit `0..4`) cùng `swpoff` (bit `5..25`).
-  - `alloc_pages_range()` & `vmap_page_range()` (được `vm_map_ram()` gọi): Cấp phát đủ `req_pgnum` khung trang từ `caller->krnl->mram` (có cơ chế **rollback** trả lại toàn bộ khung trang đã lấy qua `MEMPHY_put_freefp()` và trả `-3000` nếu thiếu RAM giữa chừng), ánh xạ từng trang ảo sang `fpn`, cập nhật `ret_rg` theo `PAGING64_PAGESZ` (`4096`), và ghi nhận trang vào `caller->mm->fifo_pgn` qua `enlist_pgn_node()` để phục vụ thay trang FIFO.
-  - `vmap_pgd_memset()` & `print_pgtbl()`: Hỗ trợ đặt giá trị mẫu `0xdeadbeef` vào PTE và in địa chỉ các cấp bảng trang đúng định dạng mẫu ` PDG=... P4g=... PUD=... PMD=...`.
+  - `init_memphy()` & `MEMPHY_format()`: Khởi tạo vùng lưu trữ vật lý (`storage`), xử lý an toàn trường hợp RAM nhỏ hơn 1 trang 4 KB hoặc SWAP kích thước 0, tạo danh sách khung trang trống `free_fp_list` có thu hồi khi lỗi cấp phát.
+  - `MEMPHY_get_freefp()` & `MEMPHY_put_freefp()`: Lấy/trả khung trang vật lý trống trên `mp->free_fp_list` kèm kiểm tra con trỏ `NULL`.
+  - `MEMPHY_read()`, `MEMPHY_write()`, `MEMPHY_mv_csr()` & `MEMPHY_dump()`: Đọc/ghi dữ liệu trên bộ nhớ vật lý có kiểm tra biên (`addr < mp->maxsz`, tránh chia cho 0) và hỗ trợ in toàn bộ byte khác 0 để kiểm tra/gỡ lỗi.
+- **Khởi tạo và thao tác bảng trang 5 cấp theo nhu cầu (`src/mm64.c`):**
+  - `init_mm()`: Chỉ cấp phát sẵn bảng gốc `mm->pgd` (`512` phần tử `addr_t` = $512 \times 8 = 4096$ byte) và đặt `p4d = pud = pmd = pt = NULL` để **cấp phát bảng con theo nhu cầu (on-demand page-table allocation)**; đồng thời khởi tạo `VMA0` (`vm_start = vm_end = sbrk = 0`), đưa vùng khởi tạo vào `vm_freerg_list` và làm rỗng `symrgtbl`, `fifo_pgn`.
+  - `walk_pgtbl()` (helper duyệt cây 5 tầng dùng chung cho `pte_get_entry()`, `pte_set_entry()`, `pte_set_fpn()`, `pte_set_swap()`): Dùng `get_pd_from_pagenum()` tách 5 chỉ số 9-bit rồi duyệt thật qua quan hệ cha–con `PGD` $\rightarrow$ `P4D` $\rightarrow$ `PUD` $\rightarrow$ `PMD` $\rightarrow$ `PT`. Mỗi mục ở 4 tầng thư mục lưu địa chỉ con trỏ sạch tới bảng con cấp dưới (`0` nghĩa là chưa cấp phát, tránh ghi `BIT(31)` đè lên con trỏ 64-bit). Khi ghi/ánh xạ (`alloc = 1`), các bảng con chưa tồn tại được `calloc(512, sizeof(addr_t))` (4 KB/bảng) theo nhu cầu; khi đọc (`pte_get_entry()`, `alloc = 0`), nếu nhánh chưa được cấp phát thì trả về `0` mà không cấp phát bảng thừa. Nhờ cấu trúc cây thật, các trang vượt mốc 512 (ví dụ `pgn = 0` tại `pmd = 0` và `pgn = 512` tại `pmd = 1`) trỏ tới các bảng `PT` riêng biệt, không bao giờ ghi đè nhau.
+  - `pte_set_fpn()` & `pte_set_swap()`: Trên PTE tầng lá `pt_tbl[pt]`, khi ánh xạ RAM sẽ bật `PAGING_PTE_PRESENT_MASK`, xóa `SWAPPED` và ghi `fpn`; khi đẩy ra SWAP sẽ xóa `PRESENT`, bật `SWAPPED` và ghi `swptyp` (bit `0..4`) cùng `swpoff` (bit `5..25`).
+  - `alloc_pages_range()`, `vmap_page_range()` & `vm_map_ram()`: Cấp phát đủ `req_pgnum` khung trang từ `caller->krnl->mram` (có cơ chế **rollback** trả lại toàn bộ khung trang đã lấy qua `MEMPHY_put_freefp()` và trả `-3000` nếu thiếu RAM giữa chừng), ánh xạ từng trang ảo sang `fpn`, cập nhật `ret_rg` theo `PAGING64_PAGESZ` (`4096`), giải phóng các node wrapper `frm_lst` sau khi map xong để tránh rò rỉ bộ nhớ, và ghi nhận trang vào `caller->mm->fifo_pgn` qua `enlist_pgn_node()`.
+  - `vmap_pgd_memset()` & `print_pgtbl()`: Đặt giá trị mẫu `0xdeadbeef` vào PTE xuyên qua walker 5 cấp và duyệt trực tiếp từ `mm->pgd` theo `(pgd, p4d, pud, pmd)` của `start` để in địa chỉ các cấp bảng trang đúng định dạng mẫu ` PDG=... P4g=... PUD=... PMD=...`.
+
+#### c) Ví dụ dịch địa chỉ 5 cấp từ log chạy thực tế (`os_0_mlq_paging`)
+Trích từ kết quả chạy thật của nhóm (`./os os_0_mlq_paging`, RAM = `256 MB`, kích thước trang = `4096 B`) đối với **PID 1** (chương trình `input/proc/p0s`, `PRIO: 0`):
+
+```text
+Time slot   0
+ld_routine
+	Loaded a process at input/proc/p0s, PID: 1 PRIO: 0
+	CPU 0: Dispatched process  1
+Time slot   1
+ PDG=70aefc008910 P4g=70aefc009920 PUD=70aefc00a930 PMD=70aefc00b940
+Time slot   2
+ PDG=70aefc008910 P4g=70aefc009920 PUD=70aefc00a930 PMD=70aefc00b940
+Time slot   3
+libfree:238
+ PDG=70aefc008910 P4g=70aefc009920 PUD=70aefc00a930 PMD=70aefc00b940
+	Loaded a process at input/proc/p1s, PID: 3 PRIO: 0
+Initialized dma_rtl simulation
+Time slot   4
+ PDG=70aefc008910 P4g=70aefc009920 PUD=70aefc00a930 PMD=70aefc00b940
+Time slot   5
+ PDG=70aefc008910 P4g=70aefc009920 PUD=70aefc00a930 PMD=70aefc00b940
+```
+
+**Truy vết cấp phát và dịch địa chỉ của `PID 1` qua các khe thời gian trên** *(lưu ý: `PID 2` chạy `input/proc/p1s` chỉ gồm 10 lệnh `calc` nên không cấp phát trang hoặc in bảng trang trong các khe này)*:
+1. **`Time slot 1` (`alloc 300 0`):** VMA0 nâng giới hạn `sbrk` từ `0` lên `4096` byte (`0x1000`), gọi `alloc_pages_range()` xin khung vật lý đầu tiên trên `mram->free_fp_list` (do `MEMPHY_format()` cấp phát tuần tự từ đầu, khung nhận được là `FPN = 0`) và `vmap_page_range()` ánh xạ trang ảo `pgn = 0` sang `FPN = 0`. Phần dư `[0x12c, 0x1000)` được đưa vào `vm_freerg_list`.
+2. **`Time slot 2 → 4` (`alloc 300 4`, `free 0`, `alloc 100 1`):** `alloc 300 4` cấp `[0x12c, 0x258)` từ phần dư; `free 0` trả vùng `[0x0, 0x12c)` về đầu `vm_freerg_list`; sau đó `alloc 100 1` tái sử dụng ngay đoạn trống này $\rightarrow$ `symrgtbl[1] = [0x0, 0x64)`.
+3. **`Time slot 5` (`write 100 1 20`):** Lệnh ghi giá trị `100` vào thanh ghi vùng `rgid = 1` tại `offset = 20` sinh ra địa chỉ ảo:
+   $$\text{va} = \text{rg\_start} + \text{offset} = 0 + 20 = 20 = \texttt{0x0000000000000014}$$
+4. **Tách 6 trường bit (`get_pd_from_address(0x14, ...)`) và duyệt cây 5 cấp (`walk_pgtbl()`):**
+   - `PGD` (bit `56..48`) = `0` $\rightarrow$ ô `mm->pgd[0]` tại `0x70aefc008910` trỏ tới bảng `P4D`
+   - `P4D` (bit `47..39`) = `0` $\rightarrow$ ô `p4d_tbl[0]` tại `0x70aefc009920` trỏ tới bảng `PUD`
+   - `PUD` (bit `38..30`) = `0` $\rightarrow$ ô `pud_tbl[0]` tại `0x70aefc00a930` trỏ tới bảng `PMD`
+   - `PMD` (bit `29..21`) = `0` $\rightarrow$ ô `pmd_tbl[0]` tại `0x70aefc00b940` trỏ tới bảng `PT`
+   - `PT` (bit `20..12`) = `0`, `OFFSET` (bit `11..0`) = `20` (`0x014`)
+   *(Quan sát trên log thật: 4 bảng `PGD`, `P4D`, `PUD`, `PMD` có địa chỉ cách nhau `0x1010 = 4112` byte, đúng bằng `4096` byte cho 512 phần tử cộng `16` byte metadata của `calloc()`).*
+5. **Ánh xạ vật lý:** Từ ô lá `pt_tbl[0]`, `pte_get_entry()` đọc được `PTE` có cờ `PRESENT = 1`, `SWAPPED = 0`, `FPN = 0`. Do đó `pg_setval()` gửi `SYSMEM_IO_WRITE` với địa chỉ vật lý trên `MEMRAM`:
+   $$\text{phyaddr} = \text{FPN} \times 4096 + \text{OFFSET} = 0 \times 4096 + 20 = 20 \ (\texttt{0x14})$$
+   và ghi giá trị `100` vào `krnl->mram->storage[20]`.
+
+#### d) Ghi chú về khác biệt định dạng `print_pgtbl()` khi kiểm thử (`BUG-10`)
+- Trong bộ test mẫu của đề bài (`output/*.output`), định dạng dòng in của `print_pgtbl()` không đồng nhất giữa các kịch bản:
+  - Các kịch bản paging `output/os_0_mlq_paging.output` và `output/os_1_singleCPU_mlq_paging.output` sử dụng định dạng **4 cấp**: ` PDG=%llx P4g=%llx PUD=%llx PMD=%llx\n` (viết `P4g`, không có  `0x`, không in `PT=`).
+  - Trong khi đó, kịch bản `output/os_2_mlq_paging.output` (và `os_2_singleCPU_mlq_paging.output`) lại in theo dạng **5 cấp** (`P4D=`, có `0x` và PT=` dính liền phía sau).
+- Để đảm bảo khớp hoàn toàn với bộ test paging chuẩn (`os_0_*`, `os_1_*`), hàm `print_pgtbl()` tại `src/mm64.c` giữ nguyên định dạng **4 cấp** (` PDG=%llx P4g=%llx PUD=%llx PMD=%llx\n`). Khi đối chiếu `diff` ở kịch bản `os_2_*`, khác biệt địa chỉ động (ASLR) và tên trường in được chuẩn hóa bằng tùy chọn `--normalize` trong `run_tests.sh` và không ảnh hưởng đến logic dịch địa chỉ vật lý.
 
 ---
 
@@ -353,10 +400,11 @@ Xét không gian địa chỉ ảo **57 bit** (`PAGING64_CPU_BUS_WIDTH = 57`), k
      $$5\text{ bảng} \times 4\text{ KB} = \mathbf{20\text{ KB / tiến trình}}$$
    - So với $256\text{ TiB}$ của bảng 1 cấp, dung lượng tối thiểu giảm hơn **$1.37 \times 10^{10}$ lần**, đồng thời các bảng con không cần nằm liên tục cạnh nhau trên RAM.
 
-3. **Dung lượng thực tế trong mô phỏng `demacOprx` (`init_mm()` trong `src/mm64.c`):**
-   - Để giữ cấu trúc mô phỏng đơn giản và bám sát khung bài tập (`PAGING64_MAX_PGN = 512` trang tối đa = `2 MB` không gian kiểm thử), hàm `init_mm()` cấp phát sẵn 5 mảng bảng trang (`pgd`, `p4d`, `pud`, `pmd`, `pt`), mỗi mảng 512 phần tử $\times$ 8 byte:
-     $$\text{Dung lượng bảng trang / tiến trình} = 5 \times (512 \times 8\text{ bytes}) = 5 \times 4096\text{ bytes} = \mathbf{20\,480\text{ bytes} = 20\text{ KB}}$$
-   - Tổng bộ nhớ quản lý bảng trang của mô phỏng chỉ tăng tuyến tính $20\text{ KB} \times M$ theo số lượng tiến trình $M$ trong kịch bản (ví dụ 5 tiến trình trong `input/os_0_mlq_paging` chỉ tốn $5 \times 20\text{ KB} = 100\text{ KB}$ cộng thêm bảng trang nhân), giữ mức tiêu thụ RAM rất nhỏ.
+3. **Dung lượng thực tế trong mô phỏng `demacOprx` (`init_mm()` & `walk_pgtbl()` trong `src/mm64.c`):**
+   - Khi khởi tạo tiến trình (`init_mm()`), hệ thống **chỉ cấp phát 1 bảng gốc `PGD`** ($512 \times 8 = 4096\text{ bytes} = \mathbf{4\text{ KB}}$); các tiến trình thuần tính toán (như `input/proc/p1s` chỉ có các lệnh `calc`) không tốn thêm bất kỳ bảng con nào.
+   - Khi tiến trình bắt đầu cấp phát trang nhớ (trong vùng `2 MB` đầu tiên, `pgn = 0..511`), `walk_pgtbl()` cấp phát động theo nhu cầu 4 bảng con (`P4D`, `PUD`, `PMD`, `PT`) dọc nhánh truy cập:
+     $$\text{Dung lượng nhánh đầu tiên} = 5 \times (512 \times 8\text{ bytes}) = 5 \times 4096\text{ bytes} = \mathbf{20\,480\text{ bytes} = 20\text{ KB}}$$
+   - Khi tiến trình mở rộng vượt qua `512` trang (`> 2 MB`, ví dụ chuyển sang `PMD = 1`) hoặc ánh xạ các địa chỉ thưa ở vùng cao của không gian 57-bit, `walk_pgtbl()` chỉ cấp thêm đúng các bảng con thiếu dọc nhánh mới (từ `4 KB` cho một bảng `PT` mới tới tối đa `16 KB` cho một nhánh `P4D..PT` mới), đảm bảo không ghi đè chỉ số và tiết kiệm RAM đúng bản chất phân trang 5 cấp.
 
 ---
 
@@ -370,18 +418,16 @@ Xét không gian địa chỉ ảo **57 bit** (`PAGING64_CPU_BUS_WIDTH = 57`), k
   - Như cách hiện thực trong `demacOprx`: tầng trên dùng **phân đoạn (`struct vm_area_struct` với `[vm_start, vm_end]`, `sbrk`)** để quản lý các khu vực logic liên tục trên không gian ảo và kiểm soát ranh giới cấp phát; tầng dưới dùng **phân trang 5 cấp (`mm64.c`)** chia từng phân đoạn thành các trang `4 KB` ánh xạ xuống các khung RAM (`mram`) nằm rải rác. Nhờ đó hệ thống vừa giữ được cấu trúc vùng nhớ logic rõ ràng, vừa loại bỏ được phân mảnh ngoại vi khi cấp phát vật lý.
 
 #### Câu hỏi 5 (Trang 18): *Lợi ích của việc mở rộng phân trang phân cấp (hierarchical paging) lên $N$ cấp là gì?*
-1. **Tránh cấp phát bảng trang liên tục khổng lồ:** Trên kiến trúc 57-bit/64-bit, một bảng trang phẳng 1 cần tới `256 TiB` bộ nhớ liên tục cho mỗi tiến trình. Chia thành $N$ cấp (5 cấp trong `mm64.c`) giúp chia nhỏ bảng trang thành từng khối đúng bằng kích thước 1 trang (`4096` byte = `512` entry $\times$ `8` byte), có thể cấp phát phân tán trên RAM như mọi trang dữ liệu bình thường.
-2. **Hỗ trợ cấp phát thưa:** Tiến trình thực tế chỉ sử dụng một phần rất nhỏ không gian địa chỉ 64-bit (chủ yếu ở vùng đầu Data/Heap và vùng cuối Stack). Với cấu trúc cây $N$ cấp, các nhánh thư mục không dùng tới không cần cấp phát bảng con cấp dưới, giúp tiết kiệm bộ nhớ từ hàng trăm TB xuống chỉ còn vài chục KB cho mỗi tiến trình.
+1. **Tránh cấp phát bảng trang liên tục khổng lồ:** Trên kiến trúc 57-bit/64-bit, một bảng trang phẳng 1 cấp cần tới `256 TiB` bộ nhớ liên tục cho mỗi tiến trình. Chia thành $N$ cấp (5 cấp trong `mm64.c`) giúp chia nhỏ bảng trang thành từng khối đúng bằng kích thước 1 trang (`4096` byte = `512` entry $\times$ `8` byte), có thể cấp phát phân tán trên RAM như mọi trang dữ liệu bình thường.
+2. **Hỗ trợ cấp phát thưa:** Tiến trình thực tế chỉ sử dụng một phần rất nhỏ không gian địa chỉ 64-bit (chủ yếu ở vùng đầu Data/Heap và vùng cuối Stack). Với cấu trúc cây $N$ cấp, các nhánh thư mục không dùng tới không cần cấp phát bảng con cấp dưới, giúp tiết kiệm bộ nhớ từ `256 TiB` xuống chỉ còn vài chục KB cho mỗi tiến trình.
 
 #### Câu hỏi 6 (Trang 19): *Ưu điểm và nhược điểm của cơ chế phân trang (paging) so với cấp phát bộ nhớ liên tục (contiguous memory allocation) là gì?*
 
-| Tiêu chí | Cấp phát bộ nhớ liên tục (Contiguous memory ) | Cơ chế Phân trang (Paging) |
+| Tiêu chí | Cấp phát bộ nhớ liên tục (Contiguous memory) | Cơ chế Phân trang (Paging) |
 | :--- | :--- | :--- |
 | **Phân mảnh bộ nhớ** | Gây **phân mảnh ngoại vi** nặng (tổng RAM trống đủ nhưng không liền kề nhau để cấp). | **Loại bỏ hoàn toàn phân mảnh ngoại vi**; chỉ có thể dư một phần nhỏ **phân mảnh nội vi** ở trang cuối cùng (trung bình nửa trang). |
 | **Tính linh hoạt & Swap** | Khó mở rộng vùng nhớ khi đụng vùng kề bên; nếu swap phải chuyển cả khối lớn. | Mở rộng linh hoạt bằng cách xin thêm từng khung `4 KB` rời rạc (`alloc_pages_range()`); dễ swap từng trang lẻ ra `MEMSWP` (`pte_set_swap()`). |
 | **Chi phí tra cứu & Lưu trữ** | Dịch địa chỉ rất nhanh (chỉ cần thanh ghi `base + limit`), không tốn RAM lưu bảng trang. | Tốn RAM lưu cấu trúc bảng trang (`pgd..pt`) và tốn thêm chu kỳ truy cập bộ nhớ khi tra bảng đa cấp (nếu trượt TLB). |
-
-*(Ghi chú: Ví dụ dịch địa chỉ 5 cấp trích từ log chạy thực tế của nhóm cho mục `B3-3` sẽ được bổ sung tiếp sau khi tích hợp xong tầng `A2` và chạy các kịch bản `os_0_mlq_paging`, `os_1_singleCPU_mlq_paging`).*
 
 ---
 

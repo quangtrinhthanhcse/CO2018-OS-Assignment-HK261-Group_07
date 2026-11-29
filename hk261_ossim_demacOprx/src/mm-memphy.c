@@ -27,10 +27,13 @@
  */
 int MEMPHY_mv_csr(struct memphy_struct *mp, addr_t offset)
 {
-   int numstep = 0;
+   addr_t numstep = 0;
+
+   if (mp == NULL || mp->maxsz <= 0)
+      return -1;
 
    mp->cursor = 0;
-   while (numstep < offset && numstep < mp->maxsz)
+   while (numstep < offset && numstep < (addr_t)mp->maxsz)
    {
       /* Traverse sequentially */
       mp->cursor = (mp->cursor + 1) % mp->maxsz;
@@ -48,11 +51,14 @@ int MEMPHY_mv_csr(struct memphy_struct *mp, addr_t offset)
  */
 int MEMPHY_seq_read(struct memphy_struct *mp, addr_t addr, BYTE *value)
 {
-   if (mp == NULL)
+   if (mp == NULL || mp->storage == NULL || value == NULL)
       return -1;
 
    if (!mp->rdmflg)
       return -1; /* Not compatible mode for sequential read */
+
+   if (mp->maxsz <= 0 || addr >= (addr_t)mp->maxsz)
+      return -1;
 
    MEMPHY_mv_csr(mp, addr);
    *value = (BYTE)mp->storage[addr];
@@ -68,7 +74,10 @@ int MEMPHY_seq_read(struct memphy_struct *mp, addr_t addr, BYTE *value)
  */
 int MEMPHY_read(struct memphy_struct *mp, addr_t addr, BYTE *value)
 {
-   if (mp == NULL)
+   if (mp == NULL || mp->storage == NULL || value == NULL)
+      return -1;
+
+   if (mp->maxsz <= 0 || addr >= (addr_t)mp->maxsz)
       return -1;
 
    if (mp->rdmflg)
@@ -87,12 +96,14 @@ int MEMPHY_read(struct memphy_struct *mp, addr_t addr, BYTE *value)
  */
 int MEMPHY_seq_write(struct memphy_struct *mp, addr_t addr, BYTE value)
 {
-
-   if (mp == NULL)
+   if (mp == NULL || mp->storage == NULL)
       return -1;
 
    if (!mp->rdmflg)
       return -1; /* Not compatible mode for sequential read */
+
+   if (mp->maxsz <= 0 || addr >= (addr_t)mp->maxsz)
+      return -1;
 
    MEMPHY_mv_csr(mp, addr);
    mp->storage[addr] = value;
@@ -108,7 +119,10 @@ int MEMPHY_seq_write(struct memphy_struct *mp, addr_t addr, BYTE value)
  */
 int MEMPHY_write(struct memphy_struct *mp, addr_t addr, BYTE data)
 {
-   if (mp == NULL)
+   if (mp == NULL || mp->storage == NULL)
+      return -1;
+
+   if (mp->maxsz <= 0 || addr >= (addr_t)mp->maxsz)
       return -1;
 
    if (mp->rdmflg)
@@ -126,6 +140,10 @@ int MEMPHY_write(struct memphy_struct *mp, addr_t addr, BYTE data)
 int MEMPHY_format(struct memphy_struct *mp, int pagesz)
 {
    /* This setting come with fixed constant PAGESZ */
+   if (mp == NULL || pagesz <= 0)
+      return -1;
+
+   mp->free_fp_list = NULL;
    int numfp = mp->maxsz / pagesz;
    struct framephy_struct *newfst, *fst;
    int iter = 0;
@@ -135,13 +153,26 @@ int MEMPHY_format(struct memphy_struct *mp, int pagesz)
 
    /* Init head of free framephy list */
    fst = malloc(sizeof(struct framephy_struct));
+   if (fst == NULL)
+      return -1;
    fst->fpn = iter;
+   fst->fp_next = NULL;
    mp->free_fp_list = fst;
 
    /* We have list with first element, fill in the rest num-1 element member*/
    for (iter = 1; iter < numfp; iter++)
    {
       newfst = malloc(sizeof(struct framephy_struct));
+      if (newfst == NULL)
+      {
+         while (mp->free_fp_list != NULL)
+         {
+            struct framephy_struct *tmp = mp->free_fp_list;
+            mp->free_fp_list = tmp->fp_next;
+            free(tmp);
+         }
+         return -1;
+      }
       newfst->fpn = iter;
       newfst->fp_next = NULL;
       fst->fp_next = newfst;
@@ -153,17 +184,18 @@ int MEMPHY_format(struct memphy_struct *mp, int pagesz)
 
 int MEMPHY_get_freefp(struct memphy_struct *mp, addr_t *retfpn)
 {
-   struct framephy_struct *fp = mp->free_fp_list;
+   struct framephy_struct *fp;
 
+   if (mp == NULL || retfpn == NULL)
+      return -1;
+
+   fp = mp->free_fp_list;
    if (fp == NULL)
       return -1;
 
    *retfpn = fp->fpn;
    mp->free_fp_list = fp->fp_next;
-   /* 
-    * TODO MEMPHY is iteratively used up until its exhausted
-    * No garbage collector acting then it not been released
-    */
+   /* Release list node after popping free frame number */
    free(fp);
 
    return 0;
@@ -171,28 +203,34 @@ int MEMPHY_get_freefp(struct memphy_struct *mp, addr_t *retfpn)
 
 int MEMPHY_dump(struct memphy_struct *mp)
 {
-  /*
-   * TODO dump memphy contnt mp->storage
-   *     for tracing the memory content
-   */
    int i;
-   if (mp ==NULL || mp->storage == NULL)
-		return -1;
-	
-	printf("======== Physical Memory Dump =========\n");
-	for (i = 0; i < mp->maxsz; i++){
-		if (mp->storage[i] != 0){
-			printf("BYTE %08x = %d\n", i, mp->storage[i]);
-		}
-	}
+   if (mp == NULL || mp->storage == NULL || mp->maxsz < 0)
+      return -1;
+
+   printf("======== Physical Memory Dump =========\n");
+   for (i = 0; i < mp->maxsz; i++)
+   {
+      if (mp->storage[i] != 0)
+      {
+         printf("BYTE %08x = %d\n", i, mp->storage[i]);
+      }
+   }
    printf("========================================\n");
    return 0;
 }
 
 int MEMPHY_put_freefp(struct memphy_struct *mp, addr_t fpn)
 {
-   struct framephy_struct *fp = mp->free_fp_list;
-   struct framephy_struct *newnode = malloc(sizeof(struct framephy_struct));
+   struct framephy_struct *fp;
+   struct framephy_struct *newnode;
+
+   if (mp == NULL)
+      return -1;
+
+   fp = mp->free_fp_list;
+   newnode = malloc(sizeof(struct framephy_struct));
+   if (newnode == NULL)
+      return -1;
 
    /* Create new node with value fpn */
    newnode->fpn = fpn;
@@ -207,9 +245,26 @@ int MEMPHY_put_freefp(struct memphy_struct *mp, addr_t fpn)
  */
 int init_memphy(struct memphy_struct *mp, addr_t max_size, int randomflg)
 {
-   mp->storage = (BYTE *)malloc(max_size * sizeof(BYTE));
-   mp->maxsz = max_size;
-   memset(mp->storage, 0, max_size * sizeof(BYTE));
+   if (mp == NULL)
+      return -1;
+
+   mp->free_fp_list = NULL;
+   mp->used_fp_list = NULL;
+   mp->maxsz = (int)max_size;
+   if (max_size > 0)
+   {
+      mp->storage = (BYTE *)malloc(max_size * sizeof(BYTE));
+      if (mp->storage == NULL)
+      {
+         mp->maxsz = 0;
+         return -1;
+      }
+      memset(mp->storage, 0, max_size * sizeof(BYTE));
+   }
+   else
+   {
+      mp->storage = NULL;
+   }
 
 #ifdef MM64
    MEMPHY_format(mp, PAGING64_PAGESZ);
